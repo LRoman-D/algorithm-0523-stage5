@@ -22,6 +22,8 @@ from evaluator import (
     get_distance_between_ports,
     compute_global_infeasibility,
     calculate_actual_scheduling_period_hours,
+    calculate_vessel_costable_hours,
+    calculate_vessel_idle_cost,
     refresh_region_adaptation_metrics,
     _resolve_fuel_price,
     detect_vessel_type_overrides,
@@ -124,15 +126,12 @@ def calculate_kpis(schedule, vessels, scheduled_tasks, unscheduled_tasks,
         if vessel.code not in scheduled_vessel_codes or not schedule.get(vessel.code, []):
             # 空船：计算整个周期的空闲燃油消耗
             period_start = max(0, vessel.eta if vessel.eta else 0)
-            idle_hours = SCHEDULING_PERIOD_HOURS - period_start
-            if idle_hours > 0:
-                idle_days = idle_hours / 24
-                idle_consumption = vessel.ballast_idle_cons * idle_days
-                fuel_price = _resolve_fuel_price(vessel)
-                idle_cost = idle_consumption * fuel_price
-                
-                unused_vessel_idle_consumption_total += idle_consumption
-                unused_vessel_idle_cost_total += idle_cost
+            idle_result = calculate_vessel_idle_cost(
+                vessel, period_start, SCHEDULING_PERIOD_HOURS, vessel.ballast_idle_cons
+            )
+            if idle_result['hours'] > 0:
+                unused_vessel_idle_consumption_total += idle_result['consumption']
+                unused_vessel_idle_cost_total += idle_result['cost']
 
     # 遍历所有执行的任务
     for vessel_code, plans in schedule.items():
@@ -140,9 +139,11 @@ def calculate_kpis(schedule, vessels, scheduled_tasks, unscheduled_tasks,
 
         if plans:
             # 计算船舶实际连续工作时间（从可用时间到最后订单结束）
-            first_task_start = vessel.eta
+            first_task_start = max(0, vessel.eta if vessel.eta else 0)
             last_task_end = plans[-1]['completion_time']
-            vessel_working_days_actual = (last_task_end - first_task_start) / 24
+            vessel_working_days_actual = (
+                calculate_vessel_costable_hours(vessel, first_task_start, last_task_end) / 24
+            )
 
             vessel_working_days[vessel_code] = vessel_working_days_actual
             total_task_days += vessel_working_days_actual
@@ -153,25 +154,21 @@ def calculate_kpis(schedule, vessels, scheduled_tasks, unscheduled_tasks,
             first_task_departure = plans[0]['departure_time']
             period_start = max(0, vessel.eta if vessel.eta else 0)
             if first_task_departure > period_start:
-                pre_task_idle_hours = first_task_departure - period_start
-                pre_task_idle_days = pre_task_idle_hours / 24
-                pre_task_idle_consumption = vessel.ballast_idle_cons * pre_task_idle_days
-                fuel_price = _resolve_fuel_price(vessel)
-                pre_task_idle_cost = pre_task_idle_consumption * fuel_price
+                pre_idle_result = calculate_vessel_idle_cost(
+                    vessel, period_start, first_task_departure, vessel.ballast_idle_cons
+                )
 
-                pre_task_idle_consumption_total += pre_task_idle_consumption
-                pre_task_idle_cost_total += pre_task_idle_cost
+                pre_task_idle_consumption_total += pre_idle_result['consumption']
+                pre_task_idle_cost_total += pre_idle_result['cost']
 
             # 计算月末等待成本（使用 ballast_idle_cons）
             if last_task_end < SCHEDULING_PERIOD_HOURS:
-                post_task_idle_hours = SCHEDULING_PERIOD_HOURS - last_task_end
-                post_task_idle_days = post_task_idle_hours / 24
-                post_task_idle_consumption = vessel.ballast_idle_cons * post_task_idle_days
-                fuel_price = _resolve_fuel_price(vessel)
-                post_task_idle_cost = post_task_idle_consumption * fuel_price
+                post_idle_result = calculate_vessel_idle_cost(
+                    vessel, last_task_end, SCHEDULING_PERIOD_HOURS, vessel.ballast_idle_cons
+                )
 
-                post_task_idle_consumption_total += post_task_idle_consumption
-                post_task_idle_cost_total += post_task_idle_cost
+                post_task_idle_consumption_total += post_idle_result['consumption']
+                post_task_idle_cost_total += post_idle_result['cost']
 
         for i, plan in enumerate(plans):
             # 计算单个任务的成本
@@ -432,7 +429,9 @@ def calculate_kpis(schedule, vessels, scheduled_tasks, unscheduled_tasks,
                 voyage_start = max(0, vessel.eta if vessel.eta else 0)
             else:
                 voyage_start = plans[i - 1]['completion_time']
-            voyage_days = (plan['completion_time'] - voyage_start) / 24
+            voyage_days = calculate_vessel_costable_hours(
+                vessel, voyage_start, plan['completion_time']
+            ) / 24
 
             fleet_total_revenue += plan_revenue
             fleet_total_variable_cost += plan_variable_cost
@@ -1123,7 +1122,10 @@ def _calculate_vessel_total_cost_map(schedule, vessels, ports):
         plans = schedule.get(vessel.code, [])
         fuel_price = _resolve_fuel_price(vessel)
 
-        a2_fixed_cost = vessel.daily_fixed_cost * actual_period_days
+        a2_fixed_cost = (
+            vessel.daily_fixed_cost *
+            (calculate_vessel_costable_hours(vessel, 0, scheduling_period_hours) / 24)
+        )
         a3_pre_idle_cost = 0
         a4_post_idle_cost = 0
         a5_unused_idle_cost = 0
@@ -1141,26 +1143,25 @@ def _calculate_vessel_total_cost_map(schedule, vessels, ports):
 
         if not plans:
             period_start = max(0, vessel.eta if vessel.eta else 0)
-            idle_hours = scheduling_period_hours - period_start
-            if idle_hours > 0:
-                idle_days = idle_hours / 24
-                idle_consumption = vessel.ballast_idle_cons * idle_days
-                a5_unused_idle_cost = idle_consumption * fuel_price
+            idle_result = calculate_vessel_idle_cost(
+                vessel, period_start, scheduling_period_hours, vessel.ballast_idle_cons
+            )
+            a5_unused_idle_cost = idle_result['cost']
         else:
             first_task_departure = plans[0]['departure_time']
             period_start = max(0, vessel.eta if vessel.eta else 0)
             if first_task_departure > period_start:
-                pre_idle_hours = first_task_departure - period_start
-                pre_idle_days = pre_idle_hours / 24
-                pre_idle_consumption = vessel.ballast_idle_cons * pre_idle_days
-                a3_pre_idle_cost = pre_idle_consumption * fuel_price
+                pre_idle_result = calculate_vessel_idle_cost(
+                    vessel, period_start, first_task_departure, vessel.ballast_idle_cons
+                )
+                a3_pre_idle_cost = pre_idle_result['cost']
 
             last_task_end = plans[-1]['completion_time']
             if last_task_end < scheduling_period_hours:
-                post_idle_hours = scheduling_period_hours - last_task_end
-                post_idle_days = post_idle_hours / 24
-                post_idle_consumption = vessel.ballast_idle_cons * post_idle_days
-                a4_post_idle_cost = post_idle_consumption * fuel_price
+                post_idle_result = calculate_vessel_idle_cost(
+                    vessel, last_task_end, scheduling_period_hours, vessel.ballast_idle_cons
+                )
+                a4_post_idle_cost = post_idle_result['cost']
 
             for i, plan in enumerate(plans):
                 cost_result = calculate_task_cost(plan, ports, vessel_codes)
@@ -1219,7 +1220,9 @@ def _calculate_schedule_tce_metrics(schedule, vessels, reference_date, historica
             prev_end = max(0, vessel.eta if vessel.eta else 0) if i == 0 else plans[i - 1]['completion_time']
             vessel_revenue += plan.get('task_revenue', 0)
             vessel_var_cost += plan.get('variable_cost', 0)
-            vessel_voyage_days += max(0, plan['completion_time'] - prev_end) / 24
+            vessel_voyage_days += calculate_vessel_costable_hours(
+                vessel, prev_end, plan['completion_time']
+            ) / 24
 
         vessel_tce = (
             (vessel_revenue - vessel_var_cost) / vessel_voyage_days
@@ -2532,7 +2535,10 @@ def export_schedule_to_excel(schedule, vessels, filename="improved_smart_schedul
                     fuel_price = _resolve_fuel_price(vessel)
 
                     # A2: 全船队固定成本（按实际调度周期，按船输出）
-                    a2_fixed_cost = vessel.daily_fixed_cost * actual_period_days
+                    a2_fixed_cost = (
+                        vessel.daily_fixed_cost *
+                        (calculate_vessel_costable_hours(vessel, 0, SCHEDULING_PERIOD_HOURS) / 24)
+                    )
 
                     # A3/A4/A5
                     a3_pre_idle_cost = 0
@@ -2555,28 +2561,27 @@ def export_schedule_to_excel(schedule, vessels, filename="improved_smart_schedul
                     if not plans:
                         # 空船：A5 空船空闲成本
                         period_start = max(0, vessel.eta if vessel.eta else 0)
-                        idle_hours = SCHEDULING_PERIOD_HOURS - period_start
-                        if idle_hours > 0:
-                            idle_days = idle_hours / 24
-                            idle_consumption = vessel.ballast_idle_cons * idle_days
-                            a5_unused_idle_cost = idle_consumption * fuel_price
+                        idle_result = calculate_vessel_idle_cost(
+                            vessel, period_start, SCHEDULING_PERIOD_HOURS, vessel.ballast_idle_cons
+                        )
+                        a5_unused_idle_cost = idle_result['cost']
                     else:
                         # A3 前置等待成本
                         first_task_departure = plans[0]['departure_time']
                         period_start = max(0, vessel.eta if vessel.eta else 0)
                         if first_task_departure > period_start:
-                            pre_idle_hours = first_task_departure - period_start
-                            pre_idle_days = pre_idle_hours / 24
-                            pre_idle_consumption = vessel.ballast_idle_cons * pre_idle_days
-                            a3_pre_idle_cost = pre_idle_consumption * fuel_price
+                            pre_idle_result = calculate_vessel_idle_cost(
+                                vessel, period_start, first_task_departure, vessel.ballast_idle_cons
+                            )
+                            a3_pre_idle_cost = pre_idle_result['cost']
 
                         # A4 月末闲置等待成本
                         last_task_end = plans[-1]['completion_time']
                         if last_task_end < SCHEDULING_PERIOD_HOURS:
-                            post_idle_hours = SCHEDULING_PERIOD_HOURS - last_task_end
-                            post_idle_days = post_idle_hours / 24
-                            post_idle_consumption = vessel.ballast_idle_cons * post_idle_days
-                            a4_post_idle_cost = post_idle_consumption * fuel_price
+                            post_idle_result = calculate_vessel_idle_cost(
+                                vessel, last_task_end, SCHEDULING_PERIOD_HOURS, vessel.ballast_idle_cons
+                            )
+                            a4_post_idle_cost = post_idle_result['cost']
 
                         for i, plan in enumerate(plans):
                             cost_result = calculate_task_cost(plan, ports, vessel_codes)
@@ -2853,7 +2858,9 @@ def export_schedule_to_excel(schedule, vessels, filename="improved_smart_schedul
                         cur_end = plan['completion_time']
 
                         # 有效航次天数 = 本航次结束 - 上一航次结束
-                        effective_voyage_days = (cur_end - prev_end) / 24
+                        effective_voyage_days = calculate_vessel_costable_hours(
+                            vessel, prev_end, cur_end
+                        ) / 24
 
                         v_revenue_sum += plan_revenue
                         v_var_cost_sum += plan_var_cost

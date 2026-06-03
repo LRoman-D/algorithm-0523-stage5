@@ -205,12 +205,18 @@ def _combine_speed_optimization_summaries(problem_summaries):
 
 
 def _load_problem_context(excel_file_path):
+    import pandas as pd
+
     crude_dynamic_sheet = 'Sheet5 船舶动态信息表'
     product_dynamic_sheet = 'sheet11 成品油船信息'
     product_order_sheet = 'sheet12 成品油订单'
+    sheet_names = set(pd.ExcelFile(excel_file_path).sheet_names)
 
     crude_vessel_codes = get_available_vessel_codes(excel_file_path, sheet_name=crude_dynamic_sheet)
-    product_vessel_codes = get_available_vessel_codes(excel_file_path, sheet_name=product_dynamic_sheet)
+    product_vessel_codes = (
+        get_available_vessel_codes(excel_file_path, sheet_name=product_dynamic_sheet)
+        if product_dynamic_sheet in sheet_names else []
+    )
     available_vessel_codes = sorted(set(crude_vessel_codes) | set(product_vessel_codes))
 
     vessel_catalog = load_vessels_from_excel(excel_file_path, available_codes=available_vessel_codes)
@@ -243,10 +249,13 @@ def _load_problem_context(excel_file_path):
         excel_file_path, crude_vessel_codes, vessel_info, ports, freight_rates, port_to_landmark,
         reference_date=reference_date
     )
-    product_oil_orders = load_product_oil_orders_from_excel(
-        excel_file_path, product_vessel_codes, vessel_info, ports, freight_rates, port_to_landmark,
-        sheet_name=product_order_sheet, reference_date=reference_date
-    )
+    if product_order_sheet in sheet_names:
+        product_oil_orders = load_product_oil_orders_from_excel(
+            excel_file_path, product_vessel_codes, vessel_info, ports, freight_rates, port_to_landmark,
+            sheet_name=product_order_sheet, reference_date=reference_date
+        )
+    else:
+        product_oil_orders = []
 
     distances = load_distances_from_excel(excel_file_path)
     draft_data = load_vessel_draft_table(excel_file_path)

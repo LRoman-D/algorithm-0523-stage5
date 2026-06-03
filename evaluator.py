@@ -45,6 +45,73 @@ DEFAULT_TRAVEL_DISTANCE = 150
 DEFAULT_FUEL_PRICE = 4500
 
 
+def calculate_vessel_costable_hours(vessel, start_hour, end_hour):
+    """Return hours in [start_hour, end_hour] that are outside vessel unavailable periods."""
+    if start_hour is None or end_hour is None:
+        return 0
+
+    try:
+        start = float(start_hour)
+        end = float(end_hour)
+    except (TypeError, ValueError):
+        return 0
+
+    if end <= start:
+        return 0
+
+    unavailable_segments = []
+    for period in getattr(vessel, 'unavailable_periods', []) or []:
+        p_start = period.get('start')
+        if p_start is None:
+            continue
+        try:
+            p_start = float(p_start)
+            p_end_raw = period.get('end')
+            p_end = float('inf') if p_end_raw is None else float(p_end_raw)
+        except (TypeError, ValueError):
+            continue
+
+        overlap_start = max(start, p_start)
+        overlap_end = min(end, p_end)
+        if overlap_end > overlap_start:
+            unavailable_segments.append((overlap_start, overlap_end))
+
+    if not unavailable_segments:
+        return end - start
+
+    unavailable_segments.sort()
+    merged = []
+    for seg_start, seg_end in unavailable_segments:
+        if not merged or seg_start > merged[-1][1]:
+            merged.append([seg_start, seg_end])
+        else:
+            merged[-1][1] = max(merged[-1][1], seg_end)
+
+    unavailable_hours = sum(seg_end - seg_start for seg_start, seg_end in merged)
+    return max(0, (end - start) - unavailable_hours)
+
+
+def calculate_vessel_idle_cost(vessel, start_hour, end_hour, idle_cons=None):
+    """Calculate idle fuel consumption and cost, excluding unavailable periods."""
+    costable_hours = calculate_vessel_costable_hours(vessel, start_hour, end_hour)
+    if costable_hours <= 0:
+        return {
+            'hours': 0,
+            'consumption': 0,
+            'cost': 0,
+        }
+
+    if idle_cons is None:
+        idle_cons = getattr(vessel, 'ballast_idle_cons', 0)
+    fuel_price = _resolve_fuel_price(vessel)
+    consumption = idle_cons * (costable_hours / 24)
+    return {
+        'hours': costable_hours,
+        'consumption': consumption,
+        'cost': consumption * fuel_price,
+    }
+
+
 def _build_region_adaptation_status(plan, enabled=None):
     """基于plan中的区域元数据生成人类可读状态。"""
     if enabled is None:
@@ -327,9 +394,11 @@ def calculate_optimal_departure_time_from_location(vessel, vessel_codes, task, p
     # 新增：计算航次间等待时间和油耗（使用 ballast_idle_cons）
     if actual_departure > earliest_start:
         inter_voyage_waiting_time = actual_departure - earliest_start
-        inter_voyage_waiting_days = inter_voyage_waiting_time / 24
-        inter_voyage_waiting_consumption = vessel.ballast_idle_cons * inter_voyage_waiting_days
-        inter_voyage_waiting_cost = inter_voyage_waiting_consumption * vessel.fuel_price
+        inter_voyage_idle = calculate_vessel_idle_cost(
+            vessel, earliest_start, actual_departure, vessel.ballast_idle_cons
+        )
+        inter_voyage_waiting_consumption = inter_voyage_idle['consumption']
+        inter_voyage_waiting_cost = inter_voyage_idle['cost']
 
     actual_arrival = actual_departure + empty_travel_time
 
@@ -1189,9 +1258,11 @@ def calculate_total_fixed_cost(vessels, actual_period_days=30):
         actual_period_days: 实际调度周期天数（默认30天，现改为实际调度周期）
     """
     total_fixed_cost = 0
+    actual_period_hours = actual_period_days * 24
 
     for vessel in vessels:
-        vessel_fixed_cost = vessel.daily_fixed_cost * actual_period_days
+        costable_days = calculate_vessel_costable_hours(vessel, 0, actual_period_hours) / 24
+        vessel_fixed_cost = vessel.daily_fixed_cost * costable_days
         total_fixed_cost += vessel_fixed_cost
 
     return total_fixed_cost
@@ -1516,13 +1587,9 @@ def calculate_fleet_tce(schedule, vessels, reference_date, historical_tce_data):
             # 空船：计算整个周期的空闲燃油消耗
             # 从周期开始（0）或船舶可用时间（vessel.eta）到周期结束
             period_start = max(0, vessel.eta if vessel.eta else 0)
-            idle_hours = SCHEDULING_PERIOD_HOURS - period_start
-            if idle_hours > 0:
-                idle_days = idle_hours / 24
-                idle_consumption = vessel.ballast_idle_cons * idle_days
-                idle_cost = idle_consumption * fuel_price
-            else:
-                idle_cost = 0
+            idle_cost = calculate_vessel_idle_cost(
+                vessel, period_start, SCHEDULING_PERIOD_HOURS, vessel.ballast_idle_cons
+            )['cost']
 
             # 空船没有收入，只有空闲成本
             total_revenue = 0
@@ -1541,10 +1608,9 @@ def calculate_fleet_tce(schedule, vessels, reference_date, historical_tce_data):
             period_start = max(0, vessel.eta if vessel.eta else 0)
             pre_task_idle_cost = 0
             if first_task_start > period_start:
-                pre_task_idle_hours = first_task_start - period_start
-                pre_task_idle_days = pre_task_idle_hours / 24
-                pre_task_idle_consumption = vessel.ballast_idle_cons * pre_task_idle_days
-                pre_task_idle_cost = pre_task_idle_consumption * fuel_price
+                pre_task_idle_cost = calculate_vessel_idle_cost(
+                    vessel, period_start, first_task_start, vessel.ballast_idle_cons
+                )['cost']
                 # 减去第一个任务中已经包含的 inter_voyage_waiting_cost，避免重复计算
                 first_task_inter_voyage_cost = plans[0].get('inter_voyage_waiting_cost', 0)
                 if first_task_inter_voyage_cost > 0:
@@ -1556,10 +1622,9 @@ def calculate_fleet_tce(schedule, vessels, reference_date, historical_tce_data):
             last_task_end = plans[-1]['completion_time']
             post_task_idle_cost = 0
             if last_task_end < SCHEDULING_PERIOD_HOURS:
-                post_task_idle_hours = SCHEDULING_PERIOD_HOURS - last_task_end
-                post_task_idle_days = post_task_idle_hours / 24
-                post_task_idle_consumption = vessel.ballast_idle_cons * post_task_idle_days
-                post_task_idle_cost = post_task_idle_consumption * fuel_price
+                post_task_idle_cost = calculate_vessel_idle_cost(
+                    vessel, last_task_end, SCHEDULING_PERIOD_HOURS, vessel.ballast_idle_cons
+                )['cost']
 
             # 总可变成本包含前置等待成本和月末等待成本
             total_variable_cost_with_idle = total_variable_cost + pre_task_idle_cost + post_task_idle_cost

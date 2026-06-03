@@ -632,8 +632,12 @@ def load_and_set_vessel_dynamic_info(vessels, file_path, sheet_name='Sheet5 船�
             vessel.raw_region_preferences = region_preferences_raw
             vessel.region_preferences = extract_region_labels(region_preferences_raw)
 
-            # 解析"可用时段"列（实际含义：不可用时段，硬约束）
-            unavailable_raw = row.get('可用时段', None)
+            # 解析不可用时段列；兼容旧模板中误命名为"可用时段"的列。
+            unavailable_raw = row.get('不可用时段', None)
+            if (unavailable_raw is None or
+                    (isinstance(unavailable_raw, float) and pd.isna(unavailable_raw)) or
+                    str(unavailable_raw).strip() == ''):
+                unavailable_raw = row.get('可用时段', None)
             vessel.unavailable_periods = parse_unavailable_periods(
                 unavailable_raw, reference_date, ctx=f"船舶: {vessel.name}({vessel.code})"
             )

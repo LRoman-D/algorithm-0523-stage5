@@ -250,10 +250,11 @@ class ALNSOptimizer:
         from evaluator import (
             calculate_task_cost,
             calculate_actual_scheduling_period_hours,
+            calculate_vessel_costable_hours,
+            calculate_vessel_idle_cost,
             refresh_region_adaptation_metrics,
         )
 
-        from evaluator import _resolve_fuel_price
         SCHEDULING_PERIOD_HOURS = calculate_actual_scheduling_period_hours(solution, self.vessels)
 
         total_task_cost = 0
@@ -278,12 +279,10 @@ class ALNSOptimizer:
             if vessel.code not in scheduled_vessel_codes or not solution.get(vessel.code, []):
                 # 空船：计算整个周期的空闲燃油消耗
                 period_start = max(0, vessel.eta if vessel.eta else 0)
-                idle_hours = SCHEDULING_PERIOD_HOURS - period_start
-                if idle_hours > 0:
-                    idle_days = idle_hours / 24
-                    idle_consumption = vessel.ballast_idle_cons * idle_days
-                    fuel_price = _resolve_fuel_price(vessel)
-                    unused_vessel_idle_cost_total += idle_consumption * fuel_price
+                idle_result = calculate_vessel_idle_cost(
+                    vessel, period_start, SCHEDULING_PERIOD_HOURS, vessel.ballast_idle_cons
+                )
+                unused_vessel_idle_cost_total += idle_result['cost']
 
         for vessel_code, plans in solution.items():
             if vessel_code == 'unscheduled':
@@ -299,20 +298,18 @@ class ALNSOptimizer:
                 first_task_departure = plans[0]['departure_time']
                 period_start = max(0, vessel.eta if vessel.eta else 0)
                 if first_task_departure > period_start:
-                    pre_task_idle_hours = first_task_departure - period_start
-                    pre_task_idle_days = pre_task_idle_hours / 24
-                    pre_task_idle_consumption = vessel.ballast_idle_cons * pre_task_idle_days
-                    fuel_price = _resolve_fuel_price(vessel)
-                    pre_task_idle_cost_total += pre_task_idle_consumption * fuel_price
+                    pre_idle_result = calculate_vessel_idle_cost(
+                        vessel, period_start, first_task_departure, vessel.ballast_idle_cons
+                    )
+                    pre_task_idle_cost_total += pre_idle_result['cost']
 
                 # 计算月末等待成本（使用 ballast_idle_cons）
                 last_task_end = plans[-1]['completion_time']
                 if last_task_end < SCHEDULING_PERIOD_HOURS:
-                    post_task_idle_hours = SCHEDULING_PERIOD_HOURS - last_task_end
-                    post_task_idle_days = post_task_idle_hours / 24
-                    post_task_idle_consumption = vessel.ballast_idle_cons * post_task_idle_days
-                    fuel_price = _resolve_fuel_price(vessel)
-                    post_task_idle_cost_total += post_task_idle_consumption * fuel_price
+                    post_idle_result = calculate_vessel_idle_cost(
+                        vessel, last_task_end, SCHEDULING_PERIOD_HOURS, vessel.ballast_idle_cons
+                    )
+                    post_task_idle_cost_total += post_idle_result['cost']
 
             for i, plan in enumerate(plans):
                 # 成本计算
@@ -343,14 +340,18 @@ class ALNSOptimizer:
                     else:
                         # 后续航次：从上一航次结束时间开始
                         voyage_start = plans[i - 1]['completion_time']
-                    voyage_days = (plan['completion_time'] - voyage_start) / 24
+                    voyage_days = calculate_vessel_costable_hours(
+                        vessel, voyage_start, plan['completion_time']
+                    ) / 24
                     total_voyage_days += voyage_days
 
         # 计算所有船舶的固定成本（按实际调度周期）
-        actual_period_days = SCHEDULING_PERIOD_HOURS / 24
         total_daily_fixed_cost = 0
         for vessel in self.vessels:
-            vessel_daily_fixed_cost = vessel.daily_fixed_cost * actual_period_days
+            vessel_daily_fixed_cost = (
+                vessel.daily_fixed_cost *
+                (calculate_vessel_costable_hours(vessel, 0, SCHEDULING_PERIOD_HOURS) / 24)
+            )
             total_daily_fixed_cost += vessel_daily_fixed_cost
 
         # 总成本 = 任务相关成本 + 所有船舶固定成本 + 前置等待成本 + 月末等待成本 + 空船空闲成本

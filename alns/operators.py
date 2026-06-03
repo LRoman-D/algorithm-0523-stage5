@@ -14,6 +14,7 @@ from collections import defaultdict
 from config import SchedulingMode
 from evaluator import (
     calculate_task_cost, calculate_optimal_departure_time_from_location,
+    calculate_vessel_costable_hours,
     is_vessel_suitable, validate_schedule_consistency, compute_global_infeasibility
 )
 from priority_utils import (
@@ -407,7 +408,9 @@ def destroy_worst_tce_vessel(solution, destroy_size, protection_threshold=3, ves
                 prev_end = max(0, vessel.eta if vessel.eta else 0)
             else:
                 prev_end = plans[i - 1]['completion_time']
-            v_voyage_days += (plan['completion_time'] - prev_end) / 24
+            v_voyage_days += calculate_vessel_costable_hours(
+                vessel, prev_end, plan['completion_time']
+            ) / 24
 
         v_tce = (v_revenue - v_var_cost) / v_voyage_days if v_voyage_days > 0 else 0
         vessel_tce_list.append((vessel_code, v_tce, unprotected_count))
@@ -609,11 +612,15 @@ def repair_best_position(solution, tasks_to_repair, vessels=None, tasks=None, al
         if vessel_plans:
             # 插入后航次天数增量 ≈ 新任务完成时间与其前一个任务完成时间之差
             last_end = vessel_plans[-1]['completion_time']
-            voyage_days_added = max(0, (completion_time - last_end) / 24)
+            voyage_days_added = calculate_vessel_costable_hours(
+                vessel, last_end, completion_time
+            ) / 24
         else:
             # 空船：从ETA到任务完成的全部时间
             vessel_eta = max(0, vessel.eta if vessel.eta else 0)
-            voyage_days_added = max(0, (completion_time - vessel_eta) / 24)
+            voyage_days_added = calculate_vessel_costable_hours(
+                vessel, vessel_eta, completion_time
+            ) / 24
 
         net_contribution = plan_revenue - plan_var_cost
         if voyage_days_added > 0:
@@ -849,10 +856,14 @@ def repair_regret(solution, tasks_to_repair, vessels=None, tasks=None, all_tasks
         completion_time = plan_data.get('completion_time', 0)
         if vessel_plans:
             last_end = vessel_plans[-1]['completion_time']
-            voyage_days_added = max(0, (completion_time - last_end) / 24)
+            voyage_days_added = calculate_vessel_costable_hours(
+                vessel, last_end, completion_time
+            ) / 24
         else:
             vessel_eta = max(0, vessel.eta if vessel.eta else 0)
-            voyage_days_added = max(0, (completion_time - vessel_eta) / 24)
+            voyage_days_added = calculate_vessel_costable_hours(
+                vessel, vessel_eta, completion_time
+            ) / 24
         net_contribution = plan_revenue - plan_var_cost
         if voyage_days_added > 0:
             return -(net_contribution / voyage_days_added)
